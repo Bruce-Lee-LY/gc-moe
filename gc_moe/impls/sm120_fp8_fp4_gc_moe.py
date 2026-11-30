@@ -2164,7 +2164,11 @@ class SM120GCMoERoleKernel(SM120Dispatch):
             source = cute.arch.shuffle_sync(source, leader)
             pos = cute.arch.shuffle_sync(pos, leader)
             if row < valid:
-                words = ld_shared_u32x4(stage + row * 32 + row_lane * 4)
+                # N32 stages the BF16 rows in the global handoff pool.
+                if cutlass.const_expr(self.gmem_handoff and not self.shared_chunks):
+                    words = ld_global_16(Uint64((stage + row * 32 + row_lane * 4).toint()))
+                else:
+                    words = ld_shared_u32x4(stage + row * 32 + row_lane * 4)
                 row_index = Uint64(source) * self.capacity * self.topk + Uint64(pos)
                 output = (base + Uint64(self.off_relay_output)
                           + (row_index * self.colblocks + Uint64(ntile)) * _ROW_BYTES)
