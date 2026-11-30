@@ -12,6 +12,7 @@ from cutlass._mlir.dialects import arith, llvm
 
 from ..ptx.tcgen05 import (
     mma_f16_2cta,
+    mma_mxf4nvf4_2cta,
     mma_mxf8f6f4_2cta,
     mma_mxf8f6f4_k128_2cta,
     tcgen05_after_thread_sync,
@@ -256,6 +257,62 @@ def issue_mixed_k128(weight_desc_start: Uint32, activation_desc_start: Uint32,
         tcgen05_commit_2cta(stage_empty_bar, Uint16(3))
         if last_k_block != Uint32(0):
             tcgen05_commit_2cta(accum_full_bar, Uint16(3))
+    cute.arch.sync_warp()
+
+
+@cute.jit
+def _copy_block_scales_to_tmem(src: cute.Pointer, tmem: Uint32, rows: cutlass.Constexpr):
+    # Each atom contains the four scale bytes of 128 logical rows.
+    for chunk in cutlass.range_constexpr(rows // 128):
+        address = (Uint64((src + chunk * 128).toint()) >> Uint64(4)) & Uint64(0x3fff)
+        desc = address | (Uint64(8) << Uint64(32)) | (Uint64(1) << Uint64(46))
+        utccp_sf_4x32_2cta(desc, tmem + Uint32(chunk * 4))
+
+
+@cute.jit
+def issue_nvfp4_stage(weight_smem: cute.Pointer, activation_smem: cute.Pointer,
+                      weight_sf: cute.Pointer, activation_sf: cute.Pointer,
+                      accum_tmem: Uint32, weight_sf_tmem: Uint32,
+                      activation_sf_tmem: Uint32, aligned_n: Uint32,
+                      k_stage: Uint32, last: Uint32, is_shared: Uint32,
+                      empty_bar: cute.Pointer, full_bar: cute.Pointer,
+                      sf_rows: cutlass.Constexpr, load_m: cutlass.Constexpr,
+                      wide_routed: cutlass.Constexpr):
+    """Consume one stage in original K order and commit once after its MMAs."""
+    tcgen05_after_thread_sync()
+    with cute.arch.elect_one():
+        w_start = (Uint64(weight_smem.toint()) >> Uint64(4)) & Uint64(0x3fff)
+        a_start = (Uint64(activation_smem.toint()) >> Uint64(4)) & Uint64(0x3fff)
+        instr = (Uint32(16) << Uint32(24)) | ((aligned_n >> Uint32(3)) << Uint32(17))
+        if is_shared != Uint32(0):
+            desc_hi = (Uint64(2) << Uint64(61)) | (Uint64(64) << Uint64(32)) | (Uint64(1) << Uint64(46))
+            instr = instr | (Uint32(1) << Uint32(23))
+            _copy_block_scales_to_tmem(weight_sf, weight_sf_tmem, 128)
+            _copy_block_scales_to_tmem(activation_sf, activation_sf_tmem, sf_rows)
+            for k in cutlass.range_constexpr(4):
+                desc = instr | (Uint32(k) << Uint32(29)) | (Uint32(k) << Uint32(4))
+                mma_mxf8f6f4_2cta(
+                    desc_hi | (w_start + Uint64(2 * k)), desc_hi | (a_start + Uint64(2 * k)),
+                    accum_tmem, Uint32(1) if k else Uint32(k_stage != Uint32(0)),
+                    desc, weight_sf_tmem, activation_sf_tmem)
+        else:
+            desc_hi = (Uint64(4) << Uint64(61)) | (Uint64(32) << Uint64(32)) | (Uint64(1) << Uint64(46))
+            instr = instr | (Uint32(1) << Uint32(7)) | (Uint32(1) << Uint32(10))
+            for k in cutlass.range_constexpr(4 if wide_routed else 2):
+                ws = weight_sf_tmem + Uint32(k * 4)
+                xs = activation_sf_tmem + Uint32(k * (sf_rows // 32))
+                _copy_block_scales_to_tmem(weight_sf + Uint32(k * 128), ws, 128)
+                _copy_block_scales_to_tmem(activation_sf + Uint32(k * sf_rows), xs, sf_rows)
+                # Each K128 payload TMA has an independent SW64 row box.
+                # Advance by the whole box at the second atom, then by K64.
+                w_offset = (k // 2) * (128 * 64 // 16) + (k % 2) * 2
+                a_offset = (k // 2) * (load_m * 64 // 16) + (k % 2) * 2
+                mma_mxf4nvf4_2cta(
+                    desc_hi | (w_start + Uint64(w_offset)), desc_hi | (a_start + Uint64(a_offset)),
+                    accum_tmem, Uint32(1) if k else Uint32(k_stage != Uint32(0)), instr, ws, xs)
+        tcgen05_commit_2cta(empty_bar, Uint16(3))
+        if last != Uint32(0):
+            tcgen05_commit_2cta(full_bar, Uint16(3))
     cute.arch.sync_warp()
 
 

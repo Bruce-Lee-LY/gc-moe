@@ -16,6 +16,23 @@ from cutlass._mlir import ir
 
 
 @dsl_user_op
+def mma_mxf4nvf4_2cta(desc_a: Uint64, desc_b: Uint64,
+                      accum_tmem: Uint32, accumulate: Uint32,
+                      instr_desc_hi: Uint32, sfa_tmem: Uint32,
+                      sfb_tmem: Uint32, *, loc=None, ip=None) -> None:
+    """Issue one packed E2M1 K64 MMA with UE4M3 K16 scales."""
+    operands = (accum_tmem, desc_a, desc_b, instr_desc_hi,
+                accumulate, sfa_tmem, sfb_tmem)
+    llvm.inline_asm(
+        None, [x.ir_value(loc=loc, ip=ip) for x in operands],
+        '{ .reg .pred p; setp.ne.b32 p, $4, 0; '
+        'tcgen05.mma.cta_group::2.kind::mxf4nvf4.block_scale.block16 '
+        '[$0], $1, $2, $3, [$5], [$6], p; }',
+        'r,l,l,r,r,r,r', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
 def mma_mxf8f6f4_2cta(desc_a: Uint64, desc_b: Uint64,
                       accum_tmem: Uint32, accumulate: Uint32,
                       instr_desc_hi: Uint32, sfa_tmem: Uint32,

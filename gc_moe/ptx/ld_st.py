@@ -149,6 +149,15 @@ def atom_sys_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> 
 
 
 @dsl_user_op
+def red_relaxed_sys_add_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> None:
+    # Same ordering as atom_sys_add_u64 (relaxed, sys scope) without the
+    # dead return value: drops one NVLink return trip per remote reduction.
+    llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip).ir_value()],
+                    'red.relaxed.sys.global.add.u64 [$0], $1;', 'l,l,~{memory}',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+
+
+@dsl_user_op
 def atom_release_gpu_add_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> Uint32:
     previous = llvm.inline_asm(
         T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],

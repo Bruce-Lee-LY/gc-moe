@@ -6,6 +6,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Uint16, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 
 
@@ -105,6 +106,30 @@ def bf16x2_max(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
         'max.bf16x2 $0, $1, $2;', '=r,r,r',
         has_side_effects=False, asm_dialect=llvm.AsmDialect.AD_ATT)
     return Uint32(value)
+
+
+@dsl_user_op
+def e4m3x2_bits_to_f32(pair: Uint16, *, loc=None, ip=None) -> tuple[Float32, Float32]:
+    """Decode two E4M3 scale bytes through an exact half conversion."""
+    result = llvm.inline_asm(
+        ir.Type.parse('!llvm.struct<(f32, f32)>'), [pair.ir_value(loc=loc, ip=ip)],
+        '{ .reg .b32 h; .reg .b16 lo, hi; '
+        'cvt.rn.f16x2.e4m3x2 h, $2; mov.b32 {lo, hi}, h; '
+        'cvt.f32.f16 $0, lo; cvt.f32.f16 $1, hi; }',
+        '=f,=f,h', has_side_effects=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return (Float32(llvm.extractvalue(T.f32(), result, [0])),
+            Float32(llvm.extractvalue(T.f32(), result, [1])))
+
+
+@dsl_user_op
+def f32x2_to_e2m1x2_bits(low: Float32, high: Float32, *, loc=None, ip=None) -> Uint32:
+    """Return the two E2M1 values in the low byte, low element first."""
+    result = llvm.inline_asm(
+        T.i32(), [low.ir_value(loc=loc, ip=ip), high.ir_value(loc=loc, ip=ip)],
+        '{ .reg .b8 p; '
+        'cvt.rn.satfinite.e2m1x2.f32 p, $2, $1; mov.b32 $0, {p, 0, 0, 0}; }',
+        '=r,f,f', has_side_effects=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(result)
 
 
 @dsl_user_op

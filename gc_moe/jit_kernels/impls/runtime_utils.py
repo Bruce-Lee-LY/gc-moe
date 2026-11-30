@@ -12,6 +12,7 @@ _DTYPE = {
     torch.int32: cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_INT32,
     torch.float32: cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
     torch.bfloat16: cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+    torch.uint8: cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT8,
     torch.float8_e4m3fn: cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT8,
     torch.int8: cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
 }
@@ -162,9 +163,9 @@ def make_tma_weights_2d_desc(tensor: torch.Tensor, block_k: int, load_n: int,
 def make_tma_sf_desc(tensor: torch.Tensor, mn: int, k: int, block_mn: int,
           gran_k: int, groups: int, smem_outer: int,
           sf_k_stride: int = 0) -> TmaDescriptorSpec:
-    """Construct a K-major packed-int32 UE8M0 map with the MN axis first."""
-    if tensor.dtype != torch.int32 or gran_k not in (32, 128):
-        raise ValueError('GC SF is packed int32 at K32 or K128')
+    """Construct a K-major packed-int32 scale map with the MN axis first."""
+    if tensor.dtype != torch.int32 or gran_k not in (16, 32, 128):
+        raise ValueError('GC SF is packed int32 at K16, K32 or K128')
     aligned_mn = (mn + 3) // 4 * 4
     outer_stride = sf_k_stride or aligned_mn
     if outer_stride < aligned_mn:

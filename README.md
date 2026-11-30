@@ -1,12 +1,12 @@
 # GC MoE
 
-GC MoE is a CuTe DSL implementation of FP8/FP4 mixture-of-experts inference
+GC MoE is a CuTe DSL implementation of FP8/FP4 and NVFP4 mixture-of-experts inference
 with CUDA Green Contexts for NVIDIA Hopper and Blackwell GPUs. It overlaps
 expert-parallel token dispatch with
 Tensor Core computation, then combines the expert outputs through a CUDA Graph.
 The graph topology depends on the operator and shared-expert schedule.
 The operator supports routed experts and optional fused shared
-experts (SE), with FP8 routed activations, packed FP4 routed weights and
+experts (SE), with FP8 or NVFP4 routed activations, packed FP4 routed weights and
 BF16 outputs. Shared experts use FP8 weights in GC MoE and BF16 activations
 and weights in GC MoE K3.
 
@@ -15,7 +15,7 @@ it does not compile CUDA kernels.
 
 ## Operator overview
 
-SM100 provides both the general GC MoE operator and the Kimi K3 operator.
+SM100 and SM103 provide the general FP8/FP4, NVFP4 and Kimi K3 operators.
 SM90 and SM120 each have a dedicated operator. Each figure shows (a) the
 work of every graph role and (b) how the roles overlap across the two Green
 Contexts: solid bars are role execution, dashed arrows completion joins and
@@ -25,6 +25,11 @@ dotted arrows data gates.
 roles on two Green Contexts; combine joins both.
 
 ![Roles and Green Context parallelism of fp8_fp4_gc_moe on SM100](assets/fp8_fp4_gc_moe.png)
+
+**`nvfp4_nvfp4_gc_moe`** — SM100 (compute capabilities 10.0 and 10.3), three
+roles on two Green Contexts; combine joins both.
+
+![NVFP4 dispatch, routed and shared compute, and combine on two Green Contexts](assets/nvfp4_nvfp4_gc_moe.png)
 
 **`fp8_fp4_gc_moe_k3`** — SM100 (compute capabilities 10.0 and 10.3), five
 base roles for live input rows. Front feeds Router, and Router feeds Dispatch.
@@ -65,15 +70,15 @@ DSV4.1-Flash on eight NVIDIA H20 GPUs.
 
 ##### Routed experts (non-SE)
 
-![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on eight H20 GPUs](docs/h20_dsv41_flash_gc_moe.png)
+![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on eight H20 GPUs](docs/sm90/h20_dsv41_flash_gc_moe.png)
 
-[Full H20 non-SE accuracy and performance data](docs/h20_gc_moe.md).
+[Full H20 non-SE accuracy and performance data](docs/sm90/h20_gc_moe.md).
 
 ##### Fused shared experts (SE)
 
-![DSV4.1-Flash fused SE: gc_se versus gc_unfused and mega_unfused on eight H20 GPUs](docs/h20_dsv41_flash_gc_moe_se.png)
+![DSV4.1-Flash fused SE: gc_se versus gc_unfused and mega_unfused on eight H20 GPUs](docs/sm90/h20_dsv41_flash_gc_moe_se.png)
 
-[Full H20 SE accuracy and performance data](docs/h20_gc_moe_se.md).
+[Full H20 SE accuracy and performance data](docs/sm90/h20_gc_moe_se.md).
 
 #### H100 / L20Z
 
@@ -81,37 +86,50 @@ DSV4.1-Flash on eight NVIDIA L20Z (H100) GPUs.
 
 ##### Routed experts (non-SE)
 
-![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on eight H100 GPUs](docs/h100_dsv41_flash_gc_moe.png)
+![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on eight H100 GPUs](docs/sm90/h100_dsv41_flash_gc_moe.png)
 
-[Full H100 non-SE accuracy and performance data](docs/h100_gc_moe.md).
+[Full H100 non-SE accuracy and performance data](docs/sm90/h100_gc_moe.md).
 
 ##### Fused shared experts (SE)
 
-![DSV4.1-Flash fused SE: gc_se versus gc_unfused and mega_unfused on eight H100 GPUs](docs/h100_dsv41_flash_gc_moe_se.png)
+![DSV4.1-Flash fused SE: gc_se versus gc_unfused and mega_unfused on eight H100 GPUs](docs/sm90/h100_dsv41_flash_gc_moe_se.png)
 
-[Full H100 SE accuracy and performance data](docs/h100_gc_moe_se.md).
+[Full H100 SE accuracy and performance data](docs/sm90/h100_gc_moe_se.md).
 
 ### Blackwell
 
 #### B300 / L20D
 
-GLM5.2 and DSV4.1-Flash on eight NVIDIA L20D (B300) GPUs.
+On eight NVIDIA L20D (B300) GPUs, the FP8/FP4 results cover GLM5.2 and DSV4.1-Flash.
+The NVFP4 results cover MiniMax M3.1 Flash and GLM-5.2.
 
 ##### Routed experts (non-SE)
 
-![GLM5.2 non-SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/b300_glm52_gc_moe.png)
+![GLM5.2 non-SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/sm103/b300_glm52_gc_moe.png)
 
-![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/b300_dsv41_flash_gc_moe.png)
+![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/sm103/b300_dsv41_flash_gc_moe.png)
 
-[Full B300 non-SE accuracy and performance data](docs/b300_gc_moe.md).
+[Full B300 non-SE accuracy and performance data](docs/sm103/b300_gc_moe.md).
+
+![MiniMax M3.1 Flash NVFP4 non-SE: GC MoE versus DeepGEMM Mega MoE and FlashInfer MegaMoE on eight B300 GPUs](docs/sm103/b300_m31_flash_nvfp4_gc_moe.png)
+
+![GLM-5.2 NVFP4 non-SE: GC MoE versus DeepGEMM Mega MoE and FlashInfer MegaMoE on eight B300 GPUs](docs/sm103/b300_glm52_nvfp4_gc_moe.png)
+
+[B300 NVFP4 non-SE accuracy and performance data](docs/sm103/b300_nvfp4_gc_moe.md).
 
 ##### Fused shared experts (SE)
 
-![GLM5.2 fused SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/b300_glm52_gc_moe_se.png)
+![GLM5.2 fused SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/sm103/b300_glm52_gc_moe_se.png)
 
-![DSV4.1-Flash fused SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/b300_dsv41_flash_gc_moe_se.png)
+![DSV4.1-Flash fused SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](docs/sm103/b300_dsv41_flash_gc_moe_se.png)
 
-[Full B300 SE accuracy and performance data](docs/b300_gc_moe_se.md).
+[Full B300 SE accuracy and performance data](docs/sm103/b300_gc_moe_se.md).
+
+![MiniMax M3.1 Flash NVFP4 fused SE: GC MoE versus DeepGEMM Mega MoE on eight B300 GPUs](docs/sm103/b300_m31_flash_nvfp4_gc_moe_se.png)
+
+![GLM-5.2 NVFP4 fused SE: GC MoE versus DeepGEMM Mega MoE on eight B300 GPUs](docs/sm103/b300_glm52_nvfp4_gc_moe_se.png)
+
+[B300 NVFP4 SE accuracy and performance data](docs/sm103/b300_nvfp4_gc_moe_se.md).
 
 #### GB200 / L20A
 
@@ -119,23 +137,23 @@ GLM5.2 and DSV4.1-Flash on 32 NVIDIA L20A (GB200) GPUs. Kimi K3 results cover 8,
 
 ##### Routed experts (non-SE)
 
-![GLM5.2 non-SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/gb200_glm52_gc_moe.png)
+![GLM5.2 non-SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/sm100/gb200_glm52_gc_moe.png)
 
-![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/gb200_dsv41_flash_gc_moe.png)
+![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/sm100/gb200_dsv41_flash_gc_moe.png)
 
-[Full GB200 non-SE accuracy and performance data](docs/gb200_gc_moe.md).
+[Full GB200 non-SE accuracy and performance data](docs/sm100/gb200_gc_moe.md).
 
 ##### Fused shared experts (SE)
 
-![GLM5.2 fused SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/gb200_glm52_gc_moe_se.png)
+![GLM5.2 fused SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/sm100/gb200_glm52_gc_moe_se.png)
 
-![DSV4.1-Flash fused SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/gb200_dsv41_flash_gc_moe_se.png)
+![DSV4.1-Flash fused SE: GC MoE versus Mega MoE latency and speedup on 32 GB200 GPUs](docs/sm100/gb200_dsv41_flash_gc_moe_se.png)
 
-[Full GB200 SE accuracy and performance data](docs/gb200_gc_moe_se.md).
+[Full GB200 SE accuracy and performance data](docs/sm100/gb200_gc_moe_se.md).
 
-![Kimi K3 full-output decode latency and speedup for GC MoE K3, SGLang Mega MoE K3 and vLLM Mega MoE K3 on 8, 16 and 32 GB200 GPUs](docs/gb200_gc_moe_k3.png)
+![Kimi K3 full-output decode latency and speedup for GC MoE K3, SGLang Mega MoE K3 and vLLM Mega MoE K3 on 8, 16 and 32 GB200 GPUs](docs/sm100/gb200_gc_moe_k3.png)
 
-[Full GB200 Kimi K3 accuracy and performance data](docs/gb200_gc_moe_k3.md).
+[Full GB200 Kimi K3 accuracy and performance data](docs/sm100/gb200_gc_moe_k3.md).
 
 #### RTX PRO 5000
 
@@ -143,19 +161,19 @@ GLM5.2 and DSV4.1-Flash on eight NVIDIA RTX PRO 5000 72GB Blackwell GPUs.
 
 ##### Routed experts (non-SE)
 
-![GLM5.2 non-SE: GC MoE versus FlashInfer Cake and CuTeDSL on eight RTX PRO 5000 GPUs](docs/pro5000_glm52_gc_moe.png)
+![GLM5.2 non-SE: GC MoE versus FlashInfer Cake and CuTeDSL on eight RTX PRO 5000 GPUs](docs/sm120/pro5000_glm52_gc_moe.png)
 
-![DSV4.1-Flash non-SE: GC MoE versus FlashInfer Cake and CuTeDSL on eight RTX PRO 5000 GPUs](docs/pro5000_dsv41_flash_gc_moe.png)
+![DSV4.1-Flash non-SE: GC MoE versus FlashInfer Cake and CuTeDSL on eight RTX PRO 5000 GPUs](docs/sm120/pro5000_dsv41_flash_gc_moe.png)
 
-[Full RTX PRO 5000 non-SE accuracy and performance data](docs/pro5000_gc_moe.md).
+[Full RTX PRO 5000 non-SE accuracy and performance data](docs/sm120/pro5000_gc_moe.md).
 
 ##### Fused shared experts (SE)
 
-![GLM5.2 fused SE latency and speedup over Cake on eight RTX PRO 5000 GPUs](docs/pro5000_glm52_gc_moe_se.png)
+![GLM5.2 fused SE latency and speedup over Cake on eight RTX PRO 5000 GPUs](docs/sm120/pro5000_glm52_gc_moe_se.png)
 
-![DSV4.1-Flash fused SE latency and speedup over Cake on eight RTX PRO 5000 GPUs](docs/pro5000_dsv41_flash_gc_moe_se.png)
+![DSV4.1-Flash fused SE latency and speedup over Cake on eight RTX PRO 5000 GPUs](docs/sm120/pro5000_dsv41_flash_gc_moe_se.png)
 
-[Full RTX PRO 5000 SE accuracy and performance data](docs/pro5000_gc_moe_se.md).
+[Full RTX PRO 5000 SE accuracy and performance data](docs/sm120/pro5000_gc_moe_se.md).
 
 ## Quick start
 
@@ -218,39 +236,44 @@ the wheel. Wheel versions include the Git revision for a clean tree, or
 
 ## Interfaces
 
-The public entry points are exported from `gc_moe`. SM100 uses the following
+The public entry points are exported from `gc_moe`. SM100 and SM103 use the following
 allocation, weight transform and execution interfaces.
 
 | Interface | Purpose |
 | --- | --- |
-| `get_symm_buffer_for_gc_moe` | Allocate and rendezvous the symmetric input and workspace buffers. |
-| `transform_weights_for_gc_moe` | Convert quantized routed or shared weights to the required layout. |
+| `GCSymmBuffer` | Own SM100 input views, peer addresses and workspace storage. |
 | `fp8_fp4_gc_moe` | Write routed-expert output, optionally including shared experts, into `y`. |
 | `get_block_m_for_gc_moe` | Query the token block size for SM100 and SM120 shared-input scale staging. |
-| `GCSymmBuffer` | Own SM100 input views, peer addresses and workspace storage. |
-| `get_symm_buffer_for_gc_moe_k3` | Allocate and rendezvous the K3 input and workspace buffers. |
-| `transform_weights_for_gc_moe_k3` | Pack routed FP4 weight pairs or dense BF16 shared weights into the K3 slice-major layout. |
+| `get_symm_buffer_for_gc_moe` | Allocate and rendezvous the symmetric input and workspace buffers. |
+| `transform_weights_for_gc_moe` | Convert quantized routed or shared weights to the required layout. |
+| `NVFP4GCSymmBuffer` | Own NVFP4 input views, activation scales, peer addresses and workspace storage. |
+| `nvfp4_nvfp4_gc_moe` | Write routed NVFP4 expert output, optionally including FP8 shared experts, into `y`. |
+| `get_block_m_for_gc_moe_nvfp4` | Return `(routed_m, shared_m)` for the local token count. Producers writing `shared_l1_acts_sf` directly use `shared_m` for the within-tile row permutation. |
+| `get_symm_buffer_for_gc_moe_nvfp4` | Allocate and rendezvous the NVFP4 input and workspace buffers. |
+| `transform_weights_for_gc_moe_nvfp4` | Prepare routed NVFP4 weight triplets or shared FP8 weight pairs for the operator. |
+| `GCK3SymmBuffer` | Own K3 input views, peer addresses and workspace storage. |
 | `fp8_fp4_gc_moe_k3` | Run K3 from BF16 post-attention hidden states through routing, SiTU experts, and the projected sum with an optional prefix. |
 | `get_block_m_for_gc_moe_k3` | Query the routed token block size for the expert-parallel group and local token count. |
-| `GCK3SymmBuffer` | Own K3 input views, peer addresses and workspace storage. |
+| `get_symm_buffer_for_gc_moe_k3` | Allocate and rendezvous the K3 input and workspace buffers. |
+| `transform_weights_for_gc_moe_k3` | Pack routed FP4 weight pairs or dense BF16 shared weights into the K3 slice-major layout. |
 
 Hopper uses separate SM90 interfaces, also exported from `gc_moe`:
 
 | Interface | Purpose |
 | --- | --- |
+| `SM90GCSymmBuffer` | Own the independent SM90 input views, peer addresses and workspace storage. |
+| `sm90_fp8_fp4_gc_moe` | Write Hopper routed-expert output, optionally including fused shared experts, into `y`. |
 | `get_symm_buffer_for_gc_moe_sm90` | Allocate and rendezvous the Hopper input and workspace buffers. |
 | `transform_weights_for_gc_moe_sm90` | Convert routed MXFP4 or shared FP8 weights to the SM90 layout. |
-| `sm90_fp8_fp4_gc_moe` | Write Hopper routed-expert output, optionally including fused shared experts, into `y`. |
-| `SM90GCSymmBuffer` | Own the independent SM90 input views, peer addresses and workspace storage. |
 
 SM120 (compute capability 12.0) has separate interfaces.
 
 | Interface | Purpose |
 | --- | --- |
+| `SM120GCSymmBuffer` | Own SM120 input views, peer addresses and workspace storage. |
+| `sm120_fp8_fp4_gc_moe` | Write SM120 routed and optional fused shared output into `y`. |
 | `get_symm_buffer_for_gc_moe_sm120` | Allocate and rendezvous the SM120 workspace. |
 | `transform_weights_for_gc_moe_sm120` | Convert quantized routed or shared weights for SM120. |
-| `sm120_fp8_fp4_gc_moe` | Write SM120 routed and optional fused shared output into `y`. |
-| `SM120GCSymmBuffer` | Own SM120 input views, peer addresses and workspace storage. |
 
 ### Input contract
 
@@ -522,7 +545,7 @@ If you use GC MoE in your research, please cite:
 
 ```bibtex
 @misc{gcmoe2026,
-  title = {GC MoE: FP8/FP4 Mixture-of-Experts Inference with CUDA Green Contexts},
+  title = {GC MoE: FP8/FP4 and NVFP4 Mixture-of-Experts Inference with CUDA Green Contexts},
   author = {Bruce-Lee-LY},
   year = {2026},
   publisher = {GitHub},
