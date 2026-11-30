@@ -168,6 +168,9 @@ GLM5.2 and DSV4.1-Flash on eight NVIDIA RTX PRO 5000 72GB Blackwell GPUs.
   validated on RTX PRO 5000 (compute capability 12.0).
 - A CUDA driver supporting Green Contexts. Multi-GPU execution also requires
   peer-accessible GPUs and PyTorch symmetric memory, with one process per GPU.
+  On SM120, `GC_MOE_SM120_TRANSPORT=nccl` lifts the peer-access requirement:
+  peers without a load/store path are reached over the NIC through NCCL GIN.
+  This needs NCCL 2.32 and nccl4py with its CuTe DSL device bindings.
 - Python 3.10 or later.
 - A CUDA Toolkit assembler, resolved at `/usr/local/cuda/bin/ptxas` by default. The validated
   assembler is ptxas 13.2.78.
@@ -475,6 +478,8 @@ bash scripts/run_sm120_se.sh 8 both
 | `GC_MOE_PRIMARY_CTX` | `0` | Run the role kernels in the primary context instead of Green contexts; the SM split then fixes grid sizes only. |
 | `GC_MOE_BALANCED_WORKQUEUES` | `1` | Request balanced Green workqueues when supported by the driver. |
 | `GC_MOE_NVLINK_BARRIER_TIMEOUT_SECS` | `3600` | Set the positive cross-rank barrier timeout in seconds. |
+| `GC_MOE_SM120_TRANSPORT` | `p2p` | SM120 transport. `p2p` uses PyTorch symmetric memory; `nccl` registers the workspace as an NCCL window, keeps P2P for the peers NCCL maps and reaches the others over GIN (NIC). |
+| `GC_MOE_SM120_GIN_PEERS` | `auto` | With `GC_MOE_SM120_TRANSPORT=nccl`: `auto` uses GIN only for peers without a load/store path, `all` uses GIN for every peer, `none` fails if any peer needs GIN. |
 
 
 ### Test and benchmark configuration

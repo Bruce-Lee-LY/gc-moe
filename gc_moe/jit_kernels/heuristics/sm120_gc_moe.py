@@ -69,17 +69,20 @@ class SM120RoleConfig:
 @lru_cache(maxsize=256)
 def _get_sm120_role_config(config, layout, dispatch_sms: int, compute_sms: int,
                            smem_per_sm: int, reserved_smem_per_block: int = 0):
-    direct_scan = 0 < config.bound <= 2
+    # GIN peers (NIC transport) have no load/store path for the direct scan.
+    direct_scan = 0 < config.bound <= 2 and 'gin_devcomm' not in layout.views
     combine_bound = config.bound or config.capacity
     # All finalize CTAs can wait for block 0 to publish peer completion.
     combine_grid = min(compute_sms * 2,
                        max(1, (combine_bound * config.hidden + 2047) // 2048))
     # The return schedule depends only on the common bound and workspace geometry.
+    gin = 'gin_devcomm' in layout.views
     batched_returns = (not direct_scan and 'batched_routes_in' in layout.views
-                   and config.bound * config.topk >= BATCHED_MIN_ROWS_PER_EXPERT * layout.local)
+                   and (config.bound * config.topk >= BATCHED_MIN_ROWS_PER_EXPERT * layout.local
+                        or gin))
     mirror_metadata = batched_returns and 'batched_scales_in' in layout.views
     relay = (batched_returns and 'relay_output' in layout.views
-             and (not mirror_metadata or config.shared_experts > 0))
+             and (not mirror_metadata or config.shared_experts > 0 or gin))
     tokens = config.bound if batched_returns else config.tokens
     rows = (tokens * config.topk + layout.local - 1) // layout.local
     bf16_handoff = batched_returns or (config.ranks > 1 and config.tokens >= 32)

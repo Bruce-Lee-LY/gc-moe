@@ -1,6 +1,7 @@
 """Public allocation, weight preparation and launch for SM120 GC MoE."""
 from __future__ import annotations
 
+import os
 import types
 
 import torch
@@ -32,18 +33,39 @@ class SM120GCSymmBuffer:
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
         self.num_shared_experts = num_shared_experts
         self.mma_type, self.activation = 'fp8xfp4', activation
+        # GC_MOE_SM120_TRANSPORT=nccl: an NCCL window replaces symmetric memory.
+        # Peers NCCL maps keep P2P; the others go over GIN (NIC). gin_peers=all
+        # forces GIN for every peer.
+        self.gin = None
+        transport = os.environ.get('GC_MOE_SM120_TRANSPORT', 'p2p')
+        if transport not in ('p2p', 'nccl'):
+            raise ValueError('GC_MOE_SM120_TRANSPORT must be p2p or nccl')
+        devcomm_bytes = 0
+        if transport == 'nccl' and ranks > 1:
+            from .gin import gin_devcomm_nbytes
+            devcomm_bytes = gin_devcomm_nbytes()
         self.layout = SM120GCBufferLayout(ranks, num_experts, self.num_max_tokens_per_rank,
-                                         num_topk, hidden, intermediate_hidden, num_shared_experts)
-        allocator = torch if ranks == 1 else symm_mem
-        self.buffer = allocator.empty(self.layout.nbytes, dtype=torch.int8, device='cuda')
-        self.handle = (types.SimpleNamespace(buffer_ptrs=[self.buffer.data_ptr()]) if ranks == 1
-                       else symm_mem.rendezvous(self.buffer, group=group))
-        self.peer_addresses = tuple(int(ptr) for ptr in self.handle.buffer_ptrs)
+                                         num_topk, hidden, intermediate_hidden, num_shared_experts,
+                                         devcomm_bytes)
+        if devcomm_bytes:
+            from .gin import GinWorkspace
+            self.gin = GinWorkspace(group, self.rank_idx, self.layout)
+            self.buffer = self.gin.buffer
+            self.handle = None
+            self.peer_addresses = self.gin.peer_addresses
+        else:
+            allocator = torch if ranks == 1 else symm_mem
+            self.buffer = allocator.empty(self.layout.nbytes, dtype=torch.int8, device='cuda')
+            self.handle = (types.SimpleNamespace(buffer_ptrs=[self.buffer.data_ptr()]) if ranks == 1
+                           else symm_mem.rendezvous(self.buffer, group=group))
+            self.peer_addresses = tuple(int(ptr) for ptr in self.handle.buffer_ptrs)
         if (len(self.peer_addresses) != ranks
                 or any(ptr <= 0 or ptr % 16 for ptr in self.peer_addresses)
                 or self.peer_addresses[self.rank_idx] != self.buffer.data_ptr()):
             raise RuntimeError('symmetric rendezvous returned invalid peer addresses')
         self.buffer.zero_()
+        if self.gin is not None:
+            self.gin.write_handles(self.buffer)
         for name, spec in self.layout.views.items():
             setattr(self, name, self.buffer.narrow(0, spec.offset, spec.nbytes)
                     .view(getattr(torch, spec.dtype)).view(spec.shape))
@@ -67,6 +89,9 @@ class SM120GCSymmBuffer:
         for name in self.layout.views:
             setattr(self, name, None)
         self.shared_l1_acts = self.shared_l1_acts_sf = None
+        if self.gin is not None:
+            self.gin.destroy()
+            self.gin = None
         self.peer_addresses = self.handle = self.buffer = self.group = None
 
 

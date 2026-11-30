@@ -18,7 +18,13 @@ from cutlass import (Boolean, Float32, Float4E2M1FN, Float8E4M3FN,
                      Float8E8M0FNU, Int8, Int32, Int64, Uint8, Uint16, Uint32,
                      Uint64)
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
+
+try:  # NIC transport only; the P2P path does not need nccl4py.
+    import nccl.core.device.cute as ncute
+except ImportError:  # pragma: no cover
+    ncute = None
 
 from ..common.math import (
     abs_f32,
@@ -220,6 +226,178 @@ class SM120Dispatch:
         return cute.make_ptr(dtype, base + Uint64(getattr(self, 'off_' + name)),
                              cute.AddressSpace.gmem, assumed_align=16)
 
+    # --- NIC transport (GIN). A GIN peer's peer-table entry is a local shadow
+    # workspace; these helpers move the shadow regions at the sync points.
+
+    def _gin_open(self, base, peer=0):
+        """Rebuild the device communicator and window views from the workspace."""
+        ptr_type = ir.Type.parse('!llvm.ptr')
+        dev_comm = object.__new__(ncute.DevComm)
+        dev_comm._resource, dev_comm._value = None, None
+        dev_comm._materialized_ptr = llvm.inttoptr(
+            ptr_type, (base + Uint64(self.off_gin_devcomm)).ir_value())
+        window = object.__new__(ncute.Window)
+        window._resource = None
+        handle = cell(base, Uint64(self.off_gin_window), Uint64)[0]
+        window._ptr = llvm.inttoptr(ptr_type, Uint64(handle).ir_value())
+        # Signals are per context: both ends of a pair use context (a + b) % ranks.
+        gin = dev_comm.gin(ncute.GinBackendMask.ALL, Int32(peer))
+        return gin, dev_comm.team_world, window
+
+    def _gin_is_peer(self, base, peer):
+        mask = cell(base, Uint64(self.off_gin_mask), Uint32)[0]
+        return ((Uint32(mask) >> Uint32(peer)) & Uint32(1)) != Uint32(0)
+
+    def _gin_shadow(self, peer):
+        return (Uint64(peer) + Uint64(1)) * Uint64(self.ws_nbytes)
+
+    def _gin_put(self, gin, team, window, peer, offset, nbytes, signal):
+        """Put this rank's shadow of `peer` at `offset` to the peer, signal +1."""
+        size = Int32(nbytes)
+        dst = window.tensor(Uint8, cute.make_layout(size), offset=Uint64(offset))
+        src = window.tensor(Uint8, cute.make_layout(size),
+                            offset=self._gin_shadow(peer) + Uint64(offset))
+        gin.put(team, Int32(peer), window, dst, window, src, ncute.thread(),
+                is_signal=True, signal_id=Int32(signal), signal_op=1, signal_op_arg=1)
+
+    def _gin_put_own(self, gin, team, window, peer, rank, offset, nbytes, signal):
+        """Put this rank's own workspace bytes into the peer's shadow of this rank."""
+        size = Int32(nbytes)
+        dst = window.tensor(Uint8, cute.make_layout(size),
+                            offset=self._gin_shadow(rank) + Uint64(offset))
+        src = window.tensor(Uint8, cute.make_layout(size), offset=Uint64(offset))
+        gin.put(team, Int32(peer), window, dst, window, src, ncute.thread(),
+                is_signal=True, signal_id=Int32(signal), signal_op=1, signal_op_arg=1)
+
+    def _gin_get(self, gin, team, window, peer, offset, nbytes):
+        """Get the peer's workspace bytes at `offset` into its local shadow."""
+        size = Int32(nbytes)
+        remote = window.tensor(Uint8, cute.make_layout(size), offset=Uint64(offset))
+        local = window.tensor(Uint8, cute.make_layout(size),
+                              offset=self._gin_shadow(peer) + Uint64(offset))
+        gin.get(team, Int32(peer), window, remote, window, local, ncute.thread())
+
+    @cute.jit
+    def _gin_publish_routes(self, base: Uint64, rank: Uint32):
+        """Send the routes written into GIN peers' shadows (input-ready signal)."""
+        tid, _, _ = cute.arch.thread_idx()
+        block, _, _ = cute.arch.block_idx()
+        if block == 0:
+            lane = Uint32(tid % 32)
+            for peer_idx in cutlass.range(tid // 32, self.ranks, self.threads // 32):
+                peer = Uint32(peer_idx)
+                if self._gin_is_peer(base, peer) and lane == 0:
+                    gin, team, window = self._gin_open(base, (rank + peer) % Uint32(self.ranks))
+                    # The header carries this call's token count, so the
+                    # receiver can size its gets without a header round trip.
+                    self._gin_put_own(gin, team, window, peer, rank,
+                                      Uint64(self.off_header), 128, rank)
+                    # GIN always runs batched returns without mirrored metadata.
+                    span = self.capacity * self.topk * 4
+                    self._gin_put(gin, team, window, peer,
+                                  Uint64(self.off_batched_routes_in) + Uint64(rank) * span,
+                                  span, rank)
+                    gin.flush(ncute.thread())
+
+    @cute.jit
+    def _gin_wait_inputs(self, base: Uint64, peer: Uint32, rank: Uint32):
+        """Wait for a GIN peer's routes, then get its inputs into the shadow."""
+        gin, team, window = self._gin_open(base, (rank + peer) % Uint32(self.ranks))
+        # Running target: the puts per publish depend on the call's schedule.
+        published = self._field(base, 'gin_pub_target', Int64)
+        least = Int64(published[peer]) + Int64(self.gin_publish_puts)
+        published[peer] = least
+        gin.wait_signal(ncute.thread(), signal=Int32(peer), least=least)
+        shadow = base + self._gin_shadow(peer)
+        tokens = Uint32(ld_acquire_gpu_u32(self._field(shadow, 'header', Uint32) + 2))
+        self._gin_get(gin, team, window, peer, Uint64(self.off_send_count), self.ranks * self.local * 4)
+        self._gin_get(gin, team, window, peer, Uint64(self.off_expert_base), self.ranks * self.local * 4)
+        if tokens > Uint32(0):
+            self._gin_get(gin, team, window, peer, Uint64(self.off_x), tokens * Uint32(self.hidden))
+            self._gin_get(gin, team, window, peer, Uint64(self.off_x_sf),
+                          tokens * Uint32(self.hidden // 128 * 4))
+            self._gin_get(gin, team, window, peer, Uint64(self.off_topk_weights),
+                          tokens * Uint32(self.topk * 4))
+        gin.flush(ncute.thread())
+        # Once per call: raise the expected return signals from this peer by
+        # the puts it will send (role3 CTAs then only read the target).
+        start, end = self._gin_return_range(base, peer)
+        target = self._field(base, 'gin_ret_target', Int64)
+        target[peer] = Int64(target[peer]) + Int64(self._gin_return_puts(start, end))
+        fence_sys()
+
+    @cute.jit
+    def _gin_return_range(self, arena: Uint64, computer: Uint32):
+        """Positions of `arena`'s combine rows that rank `computer` returns.
+
+        `arena` is the workspace (or shadow) of the rank that owns the routes;
+        rows of one destination expert hold consecutive positions there.
+        """
+        bases = self._field(arena, 'expert_base', Uint32)
+        counts = self._field(arena, 'send_count', Uint32)
+        first = computer * Uint32(self.local)
+        last = first + Uint32(self.local - 1)
+        start = Uint32(bases[first])
+        end = Uint32(bases[last]) + cute.math.min(Uint32(counts[last]), Uint32(self.capacity))
+        return start, end
+
+    @cute.jit
+    def _gin_return_puts(self, start: Uint32, end: Uint32) -> Uint32:
+        """Signals one return transfer raises; sender and receiver agree on it."""
+        puts = Uint32(1)
+        if cutlass.const_expr(not self.relay):
+            if end > start:
+                puts = Uint32(0)
+                for block in cutlass.range(start // Uint32(64), (end - Uint32(1)) // Uint32(64) + Uint32(1)):
+                    low = cute.math.max(start, block * Uint32(64))
+                    high = cute.math.min(end, block * Uint32(64) + Uint32(64))
+                    if high - low == Uint32(64):
+                        puts += Uint32(1)
+                    else:
+                        puts += Uint32(self.colblocks)
+        return puts
+
+    @cute.jit
+    def _gin_send_returns(self, base: Uint64, peer: Uint32, rank: Uint32):
+        """Put this rank's returns from a GIN peer's shadow arena, one signal per put."""
+        gin, team, window = self._gin_open(base, (rank + peer) % Uint32(self.ranks))
+        start, end = self._gin_return_range(base + self._gin_shadow(peer), rank)
+        signal = Uint32(self.ranks) + rank
+        if end > start:
+            if cutlass.const_expr(self.relay):
+                # Relay returns are position-major BF16 rows.
+                row = self.colblocks * _ROW_BYTES
+                self._gin_put(gin, team, window, peer,
+                              Uint64(self.off_combine) + Uint64(start) * row,
+                              (end - start) * Uint32(row), signal)
+            else:
+                # 64-position by 64-column cells: whole position blocks are
+                # contiguous; partial ones are row ranges inside each cell.
+                for block in cutlass.range(start // Uint32(64), (end - Uint32(1)) // Uint32(64) + Uint32(1)):
+                    low = cute.math.max(start, block * Uint32(64))
+                    high = cute.math.min(end, block * Uint32(64) + Uint32(64))
+                    first_cell = Uint64(self.off_combine) + Uint64(block) * (self.colblocks * _CELL_BYTES)
+                    if high - low == Uint32(64):
+                        self._gin_put(gin, team, window, peer, first_cell,
+                                      self.colblocks * _CELL_BYTES, signal)
+                    else:
+                        rows = (low % Uint32(64)) * Uint32(_ROW_BYTES)
+                        for column in cutlass.range(self.colblocks):
+                            self._gin_put(gin, team, window, peer,
+                                          first_cell + Uint64(column) * _CELL_BYTES + Uint64(rows),
+                                          (high - low) * Uint32(_ROW_BYTES), signal)
+        else:
+            gin.signal(team, Int32(peer), True, Int32(signal), 1, 1, ncute.thread())
+        gin.flush(ncute.thread())
+
+    @cute.jit
+    def _gin_wait_returns(self, base: Uint64, peer: Uint32, rank: Uint32):
+        """Wait for every return put from GIN peer `peer` for this call."""
+        gin, _, _ = self._gin_open(base, (rank + peer) % Uint32(self.ranks))
+        target = self._field(base, 'gin_ret_target', Int64)
+        gin.wait_signal(ncute.thread(), signal=Int32(Uint32(self.ranks) + peer),
+                        least=Int64(target[peer]))
+
     @cute.jit
     def _dispatch_grid(self, head: cute.Pointer, epoch: Uint32,
                        counter: cutlass.Constexpr, signal: cutlass.Constexpr,
@@ -243,7 +421,7 @@ class SM120Dispatch:
     @cute.jit
     def _poll_peers(self, base: Uint64, peers: cute.Pointer, head: cute.Pointer,
                     epoch: Uint32, remote_slot: cutlass.Constexpr,
-                    gate_slot: cutlass.Constexpr):
+                    gate_slot: cutlass.Constexpr, rank: Uint32 = Uint32(0)):
         """Wait until every peer publishes `remote_slot` for this epoch.
 
         One block polls the peers over PCIe and opens a local gate, so the
@@ -255,8 +433,15 @@ class SM120Dispatch:
         peer_table = cute.make_tensor(peers, cute.make_layout((self.ranks,)))
         if block == 0:
             if tid < self.ranks:
-                wait_epoch(self._field(Uint64(peer_table[tid]), 'header', Uint32)
-                           + remote_slot, epoch, True)
+                if cutlass.const_expr(self.gin):
+                    if self._gin_is_peer(base, tid):
+                        self._gin_wait_inputs(base, Uint32(tid), rank)
+                    else:
+                        wait_epoch(self._field(Uint64(peer_table[tid]), 'header', Uint32)
+                                   + remote_slot, epoch, True)
+                else:
+                    wait_epoch(self._field(Uint64(peer_table[tid]), 'header', Uint32)
+                               + remote_slot, epoch, True)
             cute.arch.sync_threads()
             if tid == 0:
                 st_release_u32(head + gate_slot, epoch, False)
@@ -550,9 +735,11 @@ class SM120Dispatch:
             self._push_batched_routes(base, peer_table, rank, epoch, tokens)
         else:
             self._dispatch_grid(head, epoch, 13, 14, True, 1)
+        if cutlass.const_expr(self.gin):
+            self._gin_publish_routes(base, rank)
         # One block polls the peers over PCIe, the rest wait on the local
         # gate instead of re-polling remote memory from every block.
-        self._poll_peers(base, peers, head, epoch, 1, 15)
+        self._poll_peers(base, peers, head, epoch, 1, 15, rank)
         alloc = cutlass.utils.SmemAllocator()
         counts = alloc.allocate_tensor(Uint32, cute.make_layout((self.ranks,)), 4)
         prefix = alloc.allocate_tensor(Uint32, cute.make_layout((self.ranks + 1,)), 4)
@@ -1238,7 +1425,10 @@ class SM120GCMoERoleKernel(SM120Dispatch):
         self.batched_returns = schedule.batched_returns
         self.relay = schedule.relay_ctas > 0
         self.relay_ctas = schedule.relay_ctas if role == 2 else 0
-        self.direct_route_scan = 0 < config.bound <= 2
+        # NIC transport: GIN peers have no load/store path for the direct scan.
+        self.gin = 'gin_devcomm' in layout.views
+        self.ws_nbytes = layout.nbytes
+        self.direct_route_scan = 0 < config.bound <= 2 and not self.gin
         self.ranks, self.local = config.ranks, config.experts // config.ranks
         self.capacity, self.topk = config.capacity, config.topk
         self.hidden, self.intermediate = config.hidden, config.intermediate
@@ -1271,6 +1461,10 @@ class SM120GCMoERoleKernel(SM120Dispatch):
             if layout.views['handoff'].nbytes < self.grid * self.handoff_stride:
                 raise ValueError('workspace is too small for the global handoff grid')
         self._configure_dispatch(schedule)
+        if self.gin and not (self.batched_returns and not self.mirror_metadata):
+            raise ValueError('the NIC transport requires batched returns without mirrored metadata')
+        # Signals per input-ready publish to one GIN peer: header and routes.
+        self.gin_publish_puts = 2
         self.mma_tile = (MMA_TILE_M, tile_n, MMA_TILE_K)
         self.a_stage_bytes = MMA_TILE_M * MMA_TILE_K // (2 if self.compact_w else 1)
         self.b_stage_bytes = tile_n * 128
@@ -2626,8 +2820,15 @@ class SM120GCMoERoleKernel(SM120Dispatch):
         epoch = ld_acquire_gpu_u32(head)
         table = cute.make_tensor(peers, cute.make_layout((self.ranks,)))
         if block == 0 and tid < self.ranks:
-            peer_ready = self._field(Uint64(table[tid]), 'compute_ready', Uint32)
-            st_release_u32(peer_ready + rank, epoch, True)
+            if cutlass.const_expr(self.gin):
+                if self._gin_is_peer(base, tid):
+                    self._gin_send_returns(base, Uint32(tid), rank)
+                else:
+                    peer_ready = self._field(Uint64(table[tid]), 'compute_ready', Uint32)
+                    st_release_u32(peer_ready + rank, epoch, True)
+            else:
+                peer_ready = self._field(Uint64(table[tid]), 'compute_ready', Uint32)
+                st_release_u32(peer_ready + rank, epoch, True)
         active = self._field(base, 'active_ready', Uint32)
         l1_done = self._field(base, 'l1_done', Uint32)
         for expert in cutlass.range(block * self.threads + tid, self.local, self.grid * self.threads):
@@ -2638,7 +2839,13 @@ class SM120GCMoERoleKernel(SM120Dispatch):
                 head[(3, 7, 8, 10, 11, 13, 20, 22)[index]] = Uint32(0)
         if block == 0 and tid < 32:
             if tid < self.ranks:
-                wait_epoch(self._field(base, 'compute_ready', Uint32) + tid, epoch, True)
+                if cutlass.const_expr(self.gin):
+                    if self._gin_is_peer(base, tid):
+                        self._gin_wait_returns(base, Uint32(tid), rank)
+                    else:
+                        wait_epoch(self._field(base, 'compute_ready', Uint32) + tid, epoch, True)
+                else:
+                    wait_epoch(self._field(base, 'compute_ready', Uint32) + tid, epoch, True)
             cute.arch.sync_warp()
             if tid == 0:
                 st_release_u32(head + 19, epoch, False)
@@ -2675,7 +2882,13 @@ class SM120GCMoERoleKernel(SM120Dispatch):
             # and complete FP32 slot combine in the other 256 threads.
             if block == 0 and tid < self.ranks:
                 # Push completion to each peer; consumers acquire local flags.
-                st_release_u32(self._field(Uint64(table[tid]), 'compute_ready', Uint32) + rank, epoch, True)
+                if cutlass.const_expr(self.gin):
+                    if self._gin_is_peer(base, tid):
+                        self._gin_send_returns(base, Uint32(tid), rank)
+                    else:
+                        st_release_u32(self._field(Uint64(table[tid]), 'compute_ready', Uint32) + rank, epoch, True)
+                else:
+                    st_release_u32(self._field(Uint64(table[tid]), 'compute_ready', Uint32) + rank, epoch, True)
             for expert in cutlass.range(block * 128 + tid, self.local, self.grid * 128):
                 flag_out = cell(base, Uint64(self.off_active_ready) + Uint64(expert) * 4, Uint32)
                 flag_out[0] = epoch
@@ -2703,7 +2916,13 @@ class SM120GCMoERoleKernel(SM120Dispatch):
         else:
             math_tid = tid - 128
             if math_tid < self.ranks:
-                wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
+                if cutlass.const_expr(self.gin):
+                    if self._gin_is_peer(base, math_tid):
+                        self._gin_wait_returns(base, Uint32(math_tid), rank)
+                    else:
+                        wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
+                else:
+                    wait_epoch(self._field(base, 'compute_ready', Uint32) + math_tid, epoch, True)
             # Only the first `ranks` math threads wait on peers; this barrier
             # extends their acquire to every combine reader in the block.
             sync_math()

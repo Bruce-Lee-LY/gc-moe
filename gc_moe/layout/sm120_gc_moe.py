@@ -34,6 +34,8 @@ class SM120GCBufferLayout:
     hidden: int
     intermediate: int
     shared_experts: int = 0
+    # Bytes of the by-value ncclDevComm; nonzero enables the NIC transport.
+    gin_devcomm_bytes: int = 0
 
     def __post_init__(self):
         ranks, experts, capacity, topk = self.ranks, self.experts, self.capacity, self.topk
@@ -95,16 +97,21 @@ class SM120GCBufferLayout:
         # the command publisher.
         reserve('counts', (local, ranks), 'int32', 4)
         reserve('expert_arrive', (local,), 'int32', 4)
-        if ranks > 1 and capacity * topk >= BATCHED_MIN_ROWS_PER_EXPERT * local:
+        # NIC transport always uses batched relay returns: one contiguous put
+        # per peer instead of a put per combine cell.
+        gin = bool(self.gin_devcomm_bytes)
+        if ranks > 1 and (capacity * topk >= BATCHED_MIN_ROWS_PER_EXPERT * local or gin):
             reserve('batched_routes_out', (capacity * topk,), 'int32', 4)
             reserve('batched_routes_in', (ranks, capacity * topk), 'int32', 4)
-            if topk < ranks:
+            # The NIC transport sends routes only; peers read scales and
+            # weights from the inputs they get.
+            if topk < ranks and not gin:
                 reserve('batched_scales_in', (ranks, capacity, hidden // 128), 'int32', 4)
                 reserve('batched_weights_in', (ranks, capacity, topk), 'float32', 4)
             relay_shape = (ranks, capacity * topk, hidden * 2)
             # At least one expected route per token and destination makes
             # batched returns worthwhile. Shared work can also hide the copy.
-            if ((topk >= ranks or shared_experts)
+            if ((topk >= ranks or shared_experts or gin)
                     and relay_shape[0] * relay_shape[1] * relay_shape[2] <= MAX_RELAY_BYTES):
                 # FC2 stages rows by (source, source position, hidden column).
                 # Size for every route reaching this rank, including skewed routing.
@@ -117,6 +124,16 @@ class SM120GCBufferLayout:
             reserve('shared_l2_acts', (capacity, shared_i), 'float8_e4m3fn', 1)
             reserve('shared_l2_acts_sf', (capacity, shared_i // 128), 'int32', 4)
             reserve('shared_y', (capacity, hidden), 'bfloat16', 2)
+        # NIC transport: the device communicator, the window handle and the
+        # bitmask of peers reached over GIN. Each GIN peer also owns a local
+        # shadow workspace after this one (see SM120GCSymmBuffer).
+        if self.gin_devcomm_bytes:
+            reserve('gin_devcomm', (self.gin_devcomm_bytes,), 'uint8', 1)
+            reserve('gin_window', (1,), 'int64', 8)
+            reserve('gin_mask', (1,), 'int32', 4)
+            # Running return-signal target per GIN source (local only).
+            reserve('gin_ret_target', (ranks,), 'int64', 8)
+            reserve('gin_pub_target', (ranks,), 'int64', 8)
         object.__setattr__(self, 'views', MappingProxyType(views))
         object.__setattr__(self, 'nbytes', align(cursor))
         object.__setattr__(self, 'local', local)
