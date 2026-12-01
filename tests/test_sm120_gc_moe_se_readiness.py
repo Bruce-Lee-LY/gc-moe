@@ -59,8 +59,11 @@ def main():
     buffer = gc_moe.get_symm_buffer_for_gc_moe_sm120(
         dist.group.WORLD, e, capacity, 1, h, i, num_shared_experts=3)
     # All routed views remain byte-for-byte at their original offsets.
-    plain = SM120GCBufferLayout(world, e, capacity, 1, h, i)
-    assert all(buffer.layout.views[n] == spec for n, spec in plain.views.items())
+    plain = SM120GCBufferLayout(world, e, capacity, 1, h, i,
+                                gin_devcomm_bytes=buffer.layout.gin_devcomm_bytes)
+    # NIC transport views follow the shared views, so only routed views are compared.
+    assert all(buffer.layout.views[n] == spec for n, spec in plain.views.items()
+               if not n.startswith('gin_'))
     assert buffer.shared_l2_acts.shape == (capacity, 3 * i)
     weights = {}
     for count, block_n, gran_k in ((1, 128, 128), (2, 32, 32), (3, 1, 32)):
