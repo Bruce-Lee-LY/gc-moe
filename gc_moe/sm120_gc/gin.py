@@ -11,10 +11,13 @@ only the two cross-rank sync points move data over the NIC:
   for the signal and gets the peer's inputs into the peer's shadow.
 - combine: each rank puts the returns it wrote into a GIN peer's shadow to
   that peer (with a signal) instead of the remote compute_ready store.
+
+When one LSA team covers all ranks and GIN is not forced, skip GIN and shadows.
 """
 from __future__ import annotations
 
 import ctypes
+from dataclasses import replace
 import os
 
 import torch
@@ -37,43 +40,48 @@ class GinWorkspace:
     """Own the NCCL communicator, device communicator and registered window."""
 
     def __init__(self, group, rank, layout):
-        import nccl.core as nc
-        ranks = group.size()
-        self.ranks, self.rank, self.nbytes = ranks, rank, layout.nbytes
-        self.comm = nc.Communicator.init(ranks, rank, _broadcast_unique_id(group, rank))
-        # One input-ready and one return signal per source rank.
-        reqs = nc.NCCLDevCommRequirements(
-            gin_signal_count=2 * ranks,
-            gin_connection_type=nc.NcclGinConnectionType.FULL,
-            # One context per peer: puts to different peers do not share a queue.
-            gin_context_count=ranks,
-            # Many puts add to one signal slot; weak signals can drop adds.
-            gin_strong_signals_required=True)
-        self.dev_comm = self.comm.create_dev_comm(reqs)
-        self.raw = nc.mem_alloc((ranks + 1) * layout.nbytes)
-        whole = torch.from_dlpack(self.raw).view(torch.int8)
-        self.buffer = whole[:layout.nbytes]
-        self.window = self.comm.register_window(self.raw, nc.WindowFlag.COLL_SYMMETRIC)
         gin_peers = os.environ.get('GC_MOE_SM120_GIN_PEERS', 'auto')
         if gin_peers not in ('auto', 'all', 'none'):
             raise ValueError('GC_MOE_SM120_GIN_PEERS must be auto, all or none')
-        force_gin = gin_peers == 'all'
+        import nccl.core as nc
+        ranks = group.size()
+        self.comm = nc.Communicator.init(ranks, rank, _broadcast_unique_id(group, rank))
+        use_gin = gin_peers == 'all' or (gin_peers == 'auto' and self.comm.n_lsa_teams != 1)
+        if use_gin:
+            self.layout = replace(layout, gin_devcomm_bytes=gin_devcomm_nbytes())
+            # One input-ready and one return signal per source rank.
+            reqs = nc.NCCLDevCommRequirements(
+                gin_signal_count=2 * ranks,
+                gin_connection_type=nc.NcclGinConnectionType.FULL,
+                # One context per peer: puts to different peers do not share a queue.
+                gin_context_count=ranks,
+                # Many puts add to one signal slot; weak signals can drop adds.
+                gin_strong_signals_required=True)
+            self.dev_comm = self.comm.create_dev_comm(reqs)
+            alloc_bytes = (ranks + 1) * self.layout.nbytes
+        else:
+            self.layout = layout
+            self.dev_comm = None
+            alloc_bytes = layout.nbytes
+        self.raw = nc.mem_alloc(alloc_bytes)
+        whole = torch.from_dlpack(self.raw).view(torch.int8)
+        self.buffer = whole[:self.layout.nbytes]
+        self.window = self.comm.register_window(self.raw, nc.WindowFlag.COLL_SYMMETRIC)
         base = self.buffer.data_ptr()
         addresses, mask = [], 0
         for peer in range(ranks):
             ptr = 0 if peer == rank else int(self.window.get_peer_device_pointer(peer, 0) or 0)
             if peer == rank:
                 addresses.append(base)
-            elif ptr and not force_gin:
+            elif ptr and gin_peers != 'all':
                 addresses.append(ptr)
-            elif gin_peers == 'none':
+            elif not use_gin:
                 raise RuntimeError(f'NCCL maps no load/store path to peer {peer}')
             else:
-                addresses.append(base + (peer + 1) * layout.nbytes)
+                addresses.append(base + (peer + 1) * self.layout.nbytes)
                 mask |= 1 << peer
         self.peer_addresses = tuple(addresses)
         self.gin_mask = mask
-        self.layout = layout
 
     def write_handles(self, buffer):
         """Store the by-value ncclDevComm, the window handle and the GIN mask."""

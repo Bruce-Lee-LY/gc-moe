@@ -40,16 +40,12 @@ class SM120GCSymmBuffer:
         transport = os.environ.get('GC_MOE_SM120_TRANSPORT', 'p2p')
         if transport not in ('p2p', 'nccl'):
             raise ValueError('GC_MOE_SM120_TRANSPORT must be p2p or nccl')
-        devcomm_bytes = 0
-        if transport == 'nccl' and ranks > 1:
-            from .gin import gin_devcomm_nbytes
-            devcomm_bytes = gin_devcomm_nbytes()
         self.layout = SM120GCBufferLayout(ranks, num_experts, self.num_max_tokens_per_rank,
-                                         num_topk, hidden, intermediate_hidden, num_shared_experts,
-                                         devcomm_bytes)
-        if devcomm_bytes:
+                                         num_topk, hidden, intermediate_hidden, num_shared_experts)
+        if transport == 'nccl' and ranks > 1:
             from .gin import GinWorkspace
             self.gin = GinWorkspace(group, self.rank_idx, self.layout)
+            self.layout = self.gin.layout
             self.buffer = self.gin.buffer
             self.handle = None
             self.peer_addresses = self.gin.peer_addresses
@@ -64,7 +60,7 @@ class SM120GCSymmBuffer:
                 or self.peer_addresses[self.rank_idx] != self.buffer.data_ptr()):
             raise RuntimeError('symmetric rendezvous returned invalid peer addresses')
         self.buffer.zero_()
-        if self.gin is not None:
+        if self.layout.gin_devcomm_bytes:
             self.gin.write_handles(self.buffer)
         for name, spec in self.layout.views.items():
             setattr(self, name, self.buffer.narrow(0, spec.offset, spec.nbytes)
