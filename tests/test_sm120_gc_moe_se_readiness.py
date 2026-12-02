@@ -32,11 +32,11 @@ def main():
     args = parser.parse_args()
     if args.replays < 1:
         parser.error('--replays must be positive')
-    rank = int(os.environ['LOCAL_RANK'])
-    torch.cuda.set_device(rank)
-    device = torch.device('cuda', rank)
+    local_rank = int(os.environ['LOCAL_RANK'])
+    torch.cuda.set_device(local_rank)
+    device = torch.device('cuda', local_rank)
     dist.init_process_group('nccl', device_id=device)
-    world = dist.get_world_size()
+    rank, world = dist.get_rank(), dist.get_world_size()
     h, i, e, capacity = 512, 256, max(8, world), 256
     assert e % world == 0
     raw = tuple(cast_grouped_weights_to_fp4(w) for w in build_full_weights(e, i, h, device))

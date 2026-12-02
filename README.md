@@ -170,6 +170,8 @@ GLM5.2 and DSV4.1-Flash on eight NVIDIA RTX PRO 5000 72GB Blackwell GPUs.
   peer-accessible GPUs and PyTorch symmetric memory, with one process per GPU.
   On SM120, `GC_MOE_SM120_TRANSPORT=nccl` lifts the peer-access requirement:
   peers without a load/store path are reached over the NIC through NCCL GIN.
+  This includes peers on other hosts, so expert parallelism can span hosts
+  (validated at EP16 on two 8-GPU hosts); `p2p` is limited to one host.
   This needs NCCL 2.32 and nccl4py with its CuTe DSL device bindings.
 - Python 3.10 or later.
 - A CUDA Toolkit assembler, resolved at `/usr/local/cuda/bin/ptxas` by default. The validated
