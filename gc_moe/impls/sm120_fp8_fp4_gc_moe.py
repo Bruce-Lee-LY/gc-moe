@@ -283,21 +283,26 @@ class SM120Dispatch:
         tid, _, _ = cute.arch.thread_idx()
         block, _, _ = cute.arch.block_idx()
         if block == 0:
-            lane = Uint32(tid % 32)
-            for peer_idx in cutlass.range(tid // 32, self.ranks, self.threads // 32):
+            # One thread per peer. The same thread then waits for that peer's
+            # inputs on the same context, and that flush also completes these puts.
+            for peer_idx in cutlass.range(tid, self.ranks, self.threads):
                 peer = Uint32(peer_idx)
-                if self._gin_is_peer(base, peer) and lane == 0:
+                if self._gin_is_peer(base, peer):
                     gin, team, window = self._gin_open(base, (rank + peer) % Uint32(self.ranks))
                     # The header carries this call's token count, so the
                     # receiver can size its gets without a header round trip.
                     self._gin_put_own(gin, team, window, peer, rank,
                                       Uint64(self.off_header), 128, rank)
+                    # Counts and bases ride along, so the receiver gets only the inputs.
+                    self._gin_put_own(gin, team, window, peer, rank, Uint64(self.off_send_count),
+                                      self.ranks * self.local * 4, rank)
+                    self._gin_put_own(gin, team, window, peer, rank, Uint64(self.off_expert_base),
+                                      self.ranks * self.local * 4, rank)
                     # GIN always runs batched returns without mirrored metadata.
                     span = self.capacity * self.topk * 4
                     self._gin_put(gin, team, window, peer,
                                   Uint64(self.off_batched_routes_in) + Uint64(rank) * span,
                                   span, rank)
-                    gin.flush(ncute.thread())
 
     @cute.jit
     def _gin_wait_inputs(self, base: Uint64, peer: Uint32, rank: Uint32):
@@ -310,8 +315,6 @@ class SM120Dispatch:
         gin.wait_signal(ncute.thread(), signal=Int32(peer), least=least)
         shadow = base + self._gin_shadow(peer)
         tokens = Uint32(ld_acquire_gpu_u32(self._field(shadow, 'header', Uint32) + 2))
-        self._gin_get(gin, team, window, peer, Uint64(self.off_send_count), self.ranks * self.local * 4)
-        self._gin_get(gin, team, window, peer, Uint64(self.off_expert_base), self.ranks * self.local * 4)
         if tokens > Uint32(0):
             self._gin_get(gin, team, window, peer, Uint64(self.off_x), tokens * Uint32(self.hidden))
             self._gin_get(gin, team, window, peer, Uint64(self.off_x_sf),
@@ -1464,7 +1467,7 @@ class SM120GCMoERoleKernel(SM120Dispatch):
         if self.gin and not (self.batched_returns and not self.mirror_metadata):
             raise ValueError('the NIC transport requires batched returns without mirrored metadata')
         # Signals per input-ready publish to one GIN peer: header and routes.
-        self.gin_publish_puts = 2
+        self.gin_publish_puts = 4
         self.mma_tile = (MMA_TILE_M, tile_n, MMA_TILE_K)
         self.a_stage_bytes = MMA_TILE_M * MMA_TILE_K // (2 if self.compact_w else 1)
         self.b_stage_bytes = tile_n * 128
