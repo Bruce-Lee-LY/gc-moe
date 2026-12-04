@@ -546,9 +546,9 @@ If you use GC MoE in your research, please cite:
 ```bibtex
 @misc{gcmoe2026,
   title = {GC MoE: FP8/FP4 and NVFP4 Mixture-of-Experts Inference with CUDA Green Contexts},
-  author = {Bruce-Lee-LY},
+  author = {{Alibaba Group}},
   year = {2026},
   publisher = {GitHub},
-  howpublished = {\url{https://github.com/Bruce-Lee-LY/gc-moe}},
+  howpublished = {\url{https://github.com/alibaba/gc-moe}},
 }
 ```
