@@ -476,6 +476,8 @@ class GCK3FrontKernel:
             if lane == 0:
                 cute.arch.mbarrier_init(accumulator_full, 1)
             cute.arch.mbarrier_init_fence()
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
         if warp == 2:
             cute.arch.alloc_tmem(2 * rows, tmem, is_two_cta=True)
         cute.arch.cluster_arrive()
