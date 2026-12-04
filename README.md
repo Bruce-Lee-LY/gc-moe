@@ -13,6 +13,22 @@ and weights in GC MoE K3.
 GPU kernels are JIT compiled on first use. Installation builds a Python wheel;
 it does not compile CUDA kernels.
 
+The Sail backend implements W4A4 and W4A8 routed decode on ZW-M890P, with optional
+fused W8A8 PTPC shared experts. It selects tiles using the expert geometry and the
+common token bound. Select the workspace with `routed_precision="fp4_fp4"` or
+`routed_precision="fp8_fp4"`. Pack MXFP4 routed weights once with
+`transform_weights_for_gc_moe_ppu(..., routed_precision=workspace.routed_precision)`.
+The packer selects the Tensor Cell packet layout for the decode mode. For W8A8
+PTPC shared experts, pass E4M3 weights and FP32 per-channel scales to the same
+packer without `routed_precision`.
+
+| PPU routed precision | Decode |
+| --- | --- |
+| W4A4 | `ppu_fp4_fp4_gc_moe` |
+| W4A8 | `ppu_fp8_fp4_gc_moe` |
+
+See the [W4A8 PPU API example](docs/ppu/zw-m890p_w4a8_gc_moe.md).
+
 ## Operator overview
 
 SM100 and SM103 provide the general FP8/FP4, NVFP4 and Kimi K3 operators.
@@ -56,7 +72,7 @@ Green mode. Routed Compute waits for the expert counters from Dispatch.
 
 ## Performance
 
-Decode latency comparing GC MoE with Mega MoE using CUDA Graph replay on the GPU counts shown below.
+Decode latency comparing GC MoE with the baselines in the linked reports using graph replay.
 Kimi K3 on GB200 covers EP8, EP16 and EP32 at 1–128 tokens per rank. The other
 decode sweeps cover 1–256 tokens per rank. Total tokens equal the per-rank count
 multiplied by the number of ranks. The figures use the measurements recorded in the
@@ -174,6 +190,33 @@ GLM5.2 and DSV4.1-Flash on eight NVIDIA RTX PRO 5000 72GB Blackwell GPUs.
 ![DSV4.1-Flash fused SE latency and speedup over Cake on eight RTX PRO 5000 GPUs](docs/sm120/pro5000_dsv41_flash_gc_moe_se.png)
 
 [Full RTX PRO 5000 SE accuracy and performance data](docs/sm120/pro5000_gc_moe_se.md).
+
+### Sail
+
+#### ZW-M890P
+
+DSV4-Flash and DSV4.1-Flash on ZW-M890P PPUs. The linked reports cover EP8 and EP16.
+
+##### W4A4 routed experts
+
+![DSV4-Flash W4A4 routed latency and speedup over MegaMoE at EP8](docs/ppu/zw-m890p_dsv4_flash_w4a4_gc_moe_ep8.png)
+
+![DSV4.1-Flash W4A4 routed latency and speedup over MegaMoE at EP8](docs/ppu/zw-m890p_dsv41_flash_w4a4_gc_moe_ep8.png)
+
+[W4A4 routed accuracy and performance](docs/ppu/zw-m890p_w4a4_gc_moe.md).
+
+##### W4A4 routed with fused W8A8 PTPC shared experts
+
+![DSV4-Flash W4A4 with fused W8A8 PTPC SE latency and speedup at EP8](docs/ppu/zw-m890p_dsv4_flash_w4a4_gc_moe_se_ep8.png)
+
+![DSV4.1-Flash W4A4 with fused W8A8 PTPC SE latency and speedup at EP8](docs/ppu/zw-m890p_dsv41_flash_w4a4_gc_moe_se_ep8.png)
+
+[W4A4 fused SE accuracy and performance](docs/ppu/zw-m890p_w4a4_gc_moe_se.md).
+
+##### W4A8 routed decode
+
+[W4A8 routed experts](docs/ppu/zw-m890p_w4a8_gc_moe.md) and
+[W4A8 with fused W8A8 PTPC shared experts](docs/ppu/zw-m890p_w4a8_gc_moe_se.md).
 
 ## Quick start
 
@@ -492,11 +535,25 @@ bash scripts/run_sm120.sh 8 bench --arms baseline,cake,gc
 bash scripts/run_sm120_se.sh 8 both
 ```
 
+Use the Sail SDK 2.2.0 environment for the PPU runners. Both runners accept
+`--model dsv4-flash` and `--model dsv4.1-flash`. Pass `--w4a4` (the default)
+or `--w4a8` before the test or benchmark arguments to select routed precision.
+See the [W4A8 PPU setup](docs/ppu/zw-m890p_w4a8_gc_moe.md).
+
+```bash
+bash scripts/run_ppu.sh test --w4a4 --model dsv4-flash --mask --asymmetric
+bash scripts/run_ppu.sh readiness --w4a4 --model dsv4-flash --mode graph --steps 4
+bash scripts/run_ppu_se.sh readiness --w4a4 --model dsv4.1-flash --mode graph --steps 4
+bash scripts/run_ppu_se.sh bench --w4a4 --model dsv4-flash --warmup 20 --iters 100 --repeats 13
+bash scripts/run_ppu_se.sh bench --w4a8 --model dsv4.1-flash --warmup 20 --iters 100 --repeats 13
+```
+
 ## Configuration
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |
 | `GC_MOE_USE_LOCAL_VERSION` | `1` | Include a local revision in the wheel version; use `0` for the public version. |
+| `GC_MOE_BACKEND` | Unset | Set to `ppu` when building a wheel for a Sail PyTorch environment. |
 | `GC_MOE_WHEEL_CUDA_VERSION` | Unset | Append a user-provided CUDA label to the local wheel version. |
 | `GC_MOE_PTXAS` | `/usr/local/cuda/bin/ptxas` | Select the assembler used by the JIT. |
 | `GC_MOE_DISPATCH_SMS` | `8` for ≤8 ranks; otherwise `16` | Override the SM100 dispatch SM request for the operator's communication group; the driver determines the aligned dispatch/compute partition. |
