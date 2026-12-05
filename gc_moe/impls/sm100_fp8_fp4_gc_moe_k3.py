@@ -1490,6 +1490,8 @@ class GCK3MoERoleKernel:
                 if cta_rank == 0:
                     cute.arch.mbarrier_init(accum_empty + lane, 2 * PROJECTION_EPILOGUE_WARPS)
             cute.arch.mbarrier_init_fence()
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
         if warp == Uint32(3) and pair < jobs:
             cute.arch.alloc_tmem(2 * self.projection_tile_rows, tmem_ptr, is_two_cta=True)
         # Any admitted pair can publish, even when block zero has yet to run.
