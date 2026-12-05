@@ -10,7 +10,6 @@ from setuptools import find_namespace_packages, setup
 
 ROOT = Path(__file__).resolve().parent
 GC_MOE_USE_LOCAL_VERSION = int(os.getenv('GC_MOE_USE_LOCAL_VERSION', '1')) == 1
-GC_MOE_PPU = os.getenv('GC_MOE_BACKEND') == 'ppu'
 
 
 def get_package_version():
@@ -48,7 +47,10 @@ if __name__ == '__main__':
     setup(
         name='gc_moe',
         version=get_package_version(),
-        description='CuTe DSL Green Context MoE kernels',
+        description=(
+            'GC MoE accelerates mixture-of-experts inference with low-precision '
+            'decode kernels for NVIDIA GPUs and Sail PPUs.'
+        ),
         long_description=(ROOT / 'README.md').read_text(encoding='utf-8'),
         long_description_content_type='text/markdown',
         packages=find_namespace_packages(
@@ -57,11 +59,5 @@ if __name__ == '__main__':
         ),
         python_requires='>=3.10',
         package_data={'gc_moe.impls.ppu': ['*.cu', '*.cuh']},
-        install_requires=[] if GC_MOE_PPU else [
-            'torch>=2.11.0,<2.12',
-            'nvidia-cutlass-dsl==4.8.1',
-            'cuda-python>=13.2,<14',
-            'cuda-bindings>=13.2,<14',
-        ],
         zip_safe=False,
     )

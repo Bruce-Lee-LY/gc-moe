@@ -78,8 +78,8 @@ fi
 export CUDA_VISIBLE_DEVICES=$(IFS=,; echo "${GPU_DEVICES[*]:0:GC_MOE_LOCAL_GPUS}")
 
 GC_MOE_PYTHON_BIN=${GC_MOE_PYTHON_BIN:-/opt/conda310/bin/python}
-GC_MOE_TEST_SCRIPT=${GC_MOE_TEST_SCRIPT:-tests/test_gc_moe.py}
-GC_MOE_BENCH_SCRIPT=${GC_MOE_BENCH_SCRIPT:-benchmarks/benchmark_gc_moe.py}
+GC_MOE_TEST_SCRIPT=${GC_MOE_TEST_SCRIPT:-tests/sm100/test_gc_moe.py}
+GC_MOE_BENCH_SCRIPT=${GC_MOE_BENCH_SCRIPT:-benchmarks/sm100/benchmark_gc_moe.py}
 GC_MOE_RESULT_SUFFIX=${GC_MOE_RESULT_SUFFIX:-}
 GC_MOE_RESULT_DIR=${GC_MOE_RESULT_DIR:-$(mktemp -d "${TMPDIR:-$REPO_ROOT}/gc-moe-results.XXXXXX")}
 mkdir -p "$GC_MOE_RESULT_DIR"

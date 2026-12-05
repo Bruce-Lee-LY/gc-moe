@@ -1,6 +1,11 @@
 #pragma once
 
-#include "projection.cuh"
+#include "block_mma.cuh"
+#include "epilogue.cuh"
+#include "routed_store.cuh"
+#include "workspace.cuh"
+
+#include <algorithm>
 
 namespace gc_moe {
 

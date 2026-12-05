@@ -19,9 +19,9 @@ while true; do
     shift
 done
 case "$stage" in
-    test) entry=tests/test_ppu${precision}_gc_moe${suffix}.py ;;
-    readiness) entry=tests/test_ppu${precision}_gc_moe${suffix}_readiness.py ;;
-    bench) entry=benchmarks/benchmark_ppu${precision}_gc_moe${suffix}.py ;;
+    test) entry=tests/ppu/test_ppu${precision}_gc_moe${suffix}.py ;;
+    readiness) entry=tests/ppu/test_ppu${precision}_gc_moe${suffix}_readiness.py ;;
+    bench) entry=benchmarks/ppu/benchmark_ppu${precision}_gc_moe${suffix}.py ;;
 esac
 
 cd "$(dirname "$0")/.."

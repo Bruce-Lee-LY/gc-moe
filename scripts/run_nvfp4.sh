@@ -145,8 +145,8 @@ print(",".join(selected))
 PY
 )
 export CUDA_VISIBLE_DEVICES
-GC_MOE_TEST_SCRIPT=${GC_MOE_TEST_SCRIPT:-tests/test_nvfp4_gc_moe.py}
-GC_MOE_BENCH_SCRIPT=${GC_MOE_BENCH_SCRIPT:-benchmarks/benchmark_nvfp4_gc_moe.py}
+GC_MOE_TEST_SCRIPT=${GC_MOE_TEST_SCRIPT:-tests/sm100/test_nvfp4_gc_moe.py}
+GC_MOE_BENCH_SCRIPT=${GC_MOE_BENCH_SCRIPT:-benchmarks/sm100/benchmark_nvfp4_gc_moe.py}
 GC_MOE_RESULT_SUFFIX=${GC_MOE_RESULT_SUFFIX:-}
 GC_MOE_RESULT_DIR=${GC_MOE_RESULT_DIR:-$(mktemp -d "${TMPDIR:-$REPO_ROOT}/gc-moe-results.XXXXXX")}
 mkdir -p "$GC_MOE_RESULT_DIR"
